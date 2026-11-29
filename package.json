@@ -32,6 +32,8 @@
     "dream:railway": "bash assets/railway/run-dream.sh",
     "eval:continuity": "node --env-file-if-exists=.env scripts/eval-continuity.cjs",
     "eval:lagoon": "node scripts/eval-lagoon.cjs",
+    "eval:status": "node scripts/eval-status.cjs",
+    "eval:status-migration": "node scripts/eval-status-migration.cjs",
     "eval:qa": "node scripts/eval-qa.cjs",
     "eval:retrieval": "node scripts/eval-retrieval.cjs",
     "install:claude": "node scripts/install-claude.cjs",

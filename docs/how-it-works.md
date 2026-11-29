@@ -78,6 +78,49 @@ When a write reports `sync.committed: true` and `sync.pushed: false`, the change
 
 Event writes update a sibling `events/YYYY-MM-DD.index.json` file. The Markdown event remains the canonical memory; the sidecar is rebuildable. Search ranks indexed events and curated files with BM25 and typo tolerance ([MiniSearch](https://github.com/lucaong/minisearch)), weighting keywords above titles and titles above bodies. It returns small coherent evidence blocks from indexed events; an event found only by its keywords or title returns its first paragraphs. If no indexed result is strong enough, it returns no event result instead of scanning whole event logs.
 
+## Explicit status pilot
+
+A scope with tracked status uses a single Git-backed `status.md`. The installer can create it during [legacy migration](setup.md#status-migration-and-downgrade). Put it at the Lagoon root for global items or at `projects/<slug>/status.md` for project items. Each item has one owner. Use links from other project notes when they need to refer to the same work.
+
+Use the heading and fenced JSON format below. Actions use `open`, `blocked`, or `closed`. Claims use `current`, `needs review`, or `superseded`. A current claim requires a UTC `reviewAt` timestamp. Assign new work a new ID. Record an explicit transition to reopen existing work under its original ID.
+
+````markdown
+# Memory Status
+
+```json
+{
+  "owner": "project:example",
+  "lastCheckedAt": null,
+  "items": [
+    {
+      "id": "verify-rollout",
+      "kind": "action",
+      "title": "Verify the production rollout",
+      "status": "open",
+      "eventIds": [],
+      "transitions": [
+        {
+          "from": null,
+          "to": "open",
+          "at": "2026-11-29T10:00:00Z",
+          "reason": "The rollout still needs verification."
+        }
+      ]
+    }
+  ],
+  "unclassified": []
+}
+```
+````
+
+The first transition records the initial state. Later transitions record `from`, `to`, `at`, and `reason`. Add `evidence` with a stable reference for verified changes. Classifying a claim as `current` and reopening a closed action require evidence. A closure requires `outcome: "completed"` with evidence or `outcome: "cancelled"` with an explicit decision in the reason. Keep earlier transitions and closed records. Use `unclassified` entries with `source` and `reason` for legacy notes that still need a human decision.
+
+Use `write_memory_file` with the project scope and a resolvable Git checkout. An ambiguous project write fails. To name the owner explicitly, use the global-relative path `projects/<slug>/status.md` and the matching `project:<slug>` record owner. A global status record uses `owner: "global"`. The dedicated checker writes `lastCheckedAt`.
+
+Wake-up shows open and blocked actions, claims that need review, and any unclassified notes. It shows the last saved check time. Search keeps historical event excerpts and includes current status when the record links to an event via its ISO timestamp in `eventIds`. An exact stable ID returns the record summary.
+
+For scheduling and evaluation, see [Dream](dream.md#explicit-status-pilot) and [Development](development.md#explicit-status-eval).
+
 ## Memory Rules
 
 - Keep memory concise.

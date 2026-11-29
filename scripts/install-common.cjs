@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const { linkEventKeywords } = require("./hippocamp-memory.cjs");
+const { linkEventKeywords, migrateMemoryStatus } = require("./hippocamp-memory.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -104,6 +104,14 @@ async function prepareLagoon(globalRoot) {
     hints.push(`Older event keywords were not linked: ${error.message}`);
   }
 
+  let statusMigration;
+  try {
+    statusMigration = await migrateMemoryStatus({ root: path.resolve(globalRoot) });
+    for (const { owner, reason } of statusMigration.skipped) hints.push("Status migration skipped " + owner + ": " + reason);
+  } catch (error) {
+    hints.push("Status migration could not finish: " + error.message);
+  }
+
   const remote = await git(["remote", "get-url", "origin"], globalRoot);
   let push = "no_remote";
 
@@ -117,7 +125,7 @@ async function prepareLagoon(globalRoot) {
     }
   }
 
-  return { root: globalRoot, created, remote: remote.ok ? remote.stdout : null, push, linkedEvents: linked.length, hints };
+  return { root: globalRoot, created, remote: remote.ok ? remote.stdout : null, push, linkedEvents: linked.length, statusMigration, hints };
 }
 
 function printHints(lagoon) {

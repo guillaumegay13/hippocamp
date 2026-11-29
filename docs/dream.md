@@ -42,6 +42,19 @@ An `--all` scan reports project errors on stderr and lists them in JSON results 
 
 The GitHub Actions template at `assets/github-actions/hippocamp-dream.yml` is meant to be copied into the private Lagoon memory repo as `.github/workflows/hippocamp-dream.yml`. It runs on a schedule only, scans projects with new events or oversized wake-up context, and creates or updates one PR per project. With `HIPPOCAMP_DREAM_AUTO_MERGE=true`, Dream squash-merges the PR only when the repository name is `lagoon` and the PR changes only the two curated project files.
 
+## Explicit status pilot
+
+For an opted-in project, schedule the deterministic status checker before Dream. You can preview the review transitions without saving them:
+
+```bash
+hippocamp status-check --owner project:example
+hippocamp status-check --owner project:example --write
+```
+
+Use `--owner global` for global records. The checker records the check time and moves each due current claim to `needs review`. It leaves action states to verified checks or human decisions. Use `--no-sync` with `--write` for an isolated clone or a local-only check.
+
+Dream receives the project's tracked IDs and states. Its response must account for every ID exactly once. It may report proposed transitions backed by supplied event IDs. Review proposals separately before recording them. If validation fails or the status file changes during compaction, Dream keeps the curated files and reports the project error. Other scopes continue. Dream's PR still contains only the two curated files.
+
 ## Railway
 
 Railway can run Dream overnight even when your computer is offline. The included cron service starts once per day at `03:17 UTC`, clones the private Lagoon repo, creates or updates one Dream PR per candidate project, and exits. Set `HIPPOCAMP_DREAM_AUTO_MERGE=true` to enable the same Lagoon-only auto-merge policy.
