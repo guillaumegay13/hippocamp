@@ -4,6 +4,8 @@ const fsSync = require("node:fs");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const memory = require("./hippocamp-memory.cjs");
+const { canTransition } = require("./hippocamp-status.cjs");
+const { omitImportedStatusLines } = require("./hippocamp-status-migration.cjs");
 
 const CURATED_FILES = ["current_state.md", "open_threads.md"];
 const DEFAULT_THRESHOLD_CHARS = 20000;
@@ -238,8 +240,11 @@ async function getProjectReport(slug) {
     };
   }
 
+  const status = await memory.readMemoryStatus("project:" + safeSlug);
   return {
     files,
+    openThreads: omitImportedStatusLines(files["open_threads.md"].content, status.data),
+    status,
     projectMemoryRoot,
     slug: safeSlug,
     wakeUpChars: wake.text.length,
@@ -279,7 +284,7 @@ async function buildRecentEvidence(report, budgetChars) {
 
 async function buildThreadEvidence(report, { budgetChars }) {
   const projectRoot = getSyntheticProjectRoot(report.slug);
-  const threads = extractOpenThreads(report.files["open_threads.md"].content);
+  const threads = extractOpenThreads(report.openThreads);
   const items = [];
   let evidenceChars = 0;
 
@@ -329,7 +334,22 @@ function countEvidenceItems(threadEvidence) {
   return threadEvidence.items.reduce((total, item) => total + item.evidence.length, 0);
 }
 
+const STATUS_INSTRUCTIONS = [
+  "The status records are authoritative. Leave their states in status.md and do not duplicate the tracked actions or claims in these summaries.",
+  "Include status_ids and status_proposals in the JSON output. List every supplied status ID exactly once in status_ids, including closed and superseded records.",
+  "A proposal has id, to, reason, and eventId. Cite a supplied evidence event that supports the proposed transition. Proposals are reported for review and do not alter status. If there is no supported change, return an empty list.",
+];
+
+function statusPrompt(items) {
+  return items ? [
+    "",
+    "## Authoritative Status Records",
+    JSON.stringify(items.map(({ id, title, status }) => ({ id, title, status }))),
+  ] : [];
+}
+
 function createPrompt({ report, targetChars, threadEvidence, recentEvidence = { items: [] } }) {
+  const statusItems = report.status?.data?.items;
   return [
     {
       role: "system",
@@ -365,6 +385,7 @@ function createPrompt({ report, targetChars, threadEvidence, recentEvidence = { 
         "closed_threads lists every open-thread bullet you removed or merged, quoting the original bullet text in thread and saying why in reason (the event that closes it, or the bullet it was merged into). Rewording a thread is not removing it. Use an empty list when every thread is kept.",
         "current_state_md must start with '# Current State'.",
         "open_threads_md must start with '# Open Threads'.",
+        ...(statusItems ? STATUS_INSTRUCTIONS : []),
       ].join(" "),
     },
     {
@@ -380,7 +401,7 @@ function createPrompt({ report, targetChars, threadEvidence, recentEvidence = { 
         memory.formatDreamCurrentState(report.files["current_state.md"].content) || "# Current State",
         "",
         "## open_threads.md",
-        report.files["open_threads.md"].content.trim() || "# Open Threads",
+        (report.openThreads ?? report.files["open_threads.md"].content).trim() || "# Open Threads",
         "",
         "## Recent Event Evidence",
         "Chronological indexed event excerpts; a bounded batch, not a complete history.",
@@ -390,12 +411,13 @@ function createPrompt({ report, targetChars, threadEvidence, recentEvidence = { 
         "Evidence is retrieved from keyword-indexed project events. It is intentionally small and may be incomplete.",
         `Evidence budget: ${threadEvidence.evidenceChars}/${threadEvidence.evidenceBudgetChars} chars`,
         JSON.stringify(threadEvidence.items, null, 2),
+        ...statusPrompt(statusItems),
       ].join("\n"),
     },
   ];
 }
 
-function createCompactionRetryPrompt({ output, targetChars }) {
+function createCompactionRetryPrompt({ output, targetChars, statusItems, recentEvidence, threadEvidence }) {
   return [
     {
       role: "system",
@@ -414,6 +436,7 @@ function createCompactionRetryPrompt({ output, targetChars }) {
         "closed_threads lists every open-thread bullet you removed or merged, quoting the original bullet text in thread and saying why in reason (the event that closes it, or the bullet it was merged into). Rewording a thread is not removing it. Use an empty list when every thread is kept.",
         "current_state_md must start with '# Current State'.",
         "open_threads_md must start with '# Open Threads'.",
+        ...(statusItems ? STATUS_INSTRUCTIONS : []),
       ].join(" "),
     },
     {
@@ -427,6 +450,12 @@ function createCompactionRetryPrompt({ output, targetChars }) {
         "",
         "## open_threads.md",
         output.openThreads,
+        ...statusPrompt(statusItems),
+        ...(statusItems ? [
+          "",
+          "## Evidence for any status proposal",
+          JSON.stringify([...recentEvidence.items, ...threadEvidence.items.flatMap((item) => item.evidence)]),
+        ] : []),
       ].join("\n"),
     },
   ];
@@ -446,7 +475,7 @@ function createResponsesInput(messages) {
   return messages.map((message) => `${message.role.toUpperCase()}:\n${message.content}`).join("\n\n");
 }
 
-function createDreamTextFormat() {
+function createDreamTextFormat(withStatus) {
   return {
     format: {
       type: "json_schema",
@@ -455,7 +484,7 @@ function createDreamTextFormat() {
       schema: {
         type: "object",
         additionalProperties: false,
-        required: ["current_state_md", "open_threads_md", "closed_threads"],
+        required: ["current_state_md", "open_threads_md", "closed_threads", ...(withStatus ? ["status_ids", "status_proposals"] : [])],
         properties: {
           current_state_md: {
             type: "string",
@@ -463,6 +492,18 @@ function createDreamTextFormat() {
           open_threads_md: {
             type: "string",
           },
+          ...(withStatus ? {
+            status_ids: { type: "array", items: { type: "string" } },
+            status_proposals: {
+              type: "array",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["id", "to", "reason", "eventId"],
+                properties: { id: { type: "string" }, to: { type: "string" }, reason: { type: "string" }, eventId: { type: "string" } },
+              },
+            },
+          } : {}),
           closed_threads: {
             type: "array",
             items: {
@@ -506,7 +547,7 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callDreamModel({ apiKey, baseUrl, messages, model }) {
+async function callDreamModel({ apiKey, baseUrl, messages, model, withStatus = false }) {
   if (!apiKey) {
     throw new Error("Missing API key. Set MANIFEST_API_KEY or pass --api-key.");
   }
@@ -533,7 +574,7 @@ async function callDreamModel({ apiKey, baseUrl, messages, model }) {
           input: createResponsesInput(messages),
           model,
           store: false,
-          text: createDreamTextFormat(),
+          text: createDreamTextFormat(withStatus),
         }),
       });
       text = await response.text();
@@ -582,7 +623,7 @@ async function callDreamModel({ apiKey, baseUrl, messages, model }) {
   throw new Error(`Dream model returned a Manifest router banner instead of JSON: ${lastBanner}`);
 }
 
-function parseDreamJson(content) {
+function parseDreamJson(content, withStatus = false) {
   const trimmed = content.trim();
   const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   const jsonText = match ? match[1].trim() : trimmed;
@@ -609,6 +650,7 @@ function parseDreamJson(content) {
   return {
     currentState: parsed.current_state_md.trim(),
     openThreads: parsed.open_threads_md.trim(),
+    ...(withStatus ? { statusIds: parsed.status_ids, statusProposals: parsed.status_proposals } : {}),
     closedThreads: closedThreads
       .filter((entry) => typeof entry?.thread === "string" && entry.thread.trim() && typeof entry?.reason === "string" && entry.reason.trim())
       .map((entry) => ({ thread: entry.thread.trim(), reason: entry.reason.trim() })),
@@ -669,21 +711,52 @@ function assertOpenThreadsAccounted(beforeThreads, output) {
   }
 }
 
+function assertStatusAccounted(items, output, evidenceIds) {
+  if (!Array.isArray(output.statusIds) || !Array.isArray(output.statusProposals)) {
+    throw new Error("Dream must return status_ids and status_proposals.");
+  }
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const seen = new Set();
+  for (const id of output.statusIds) {
+    if (!byId.has(id)) throw new Error("Dream returned unknown status ID " + id + ".");
+    if (seen.has(id)) throw new Error("Dream returned duplicate status ID " + id + ".");
+    seen.add(id);
+  }
+  for (const id of byId.keys()) {
+    if (!seen.has(id)) throw new Error("Dream omitted status ID " + id + ".");
+  }
+  seen.clear();
+  for (const proposal of output.statusProposals) {
+    const item = byId.get(proposal?.id);
+    if (!item || seen.has(item.id) || !canTransition(item.kind, item.status, proposal.to)
+      || typeof proposal.reason !== "string" || !proposal.reason.trim() || !evidenceIds.has(proposal.eventId)) {
+      throw new Error("Dream returned an unsupported status proposal for " + (proposal?.id ?? "an unnamed ID") + ".");
+    }
+    seen.add(item.id);
+  }
+}
+
 async function compactDreamOutput({ apiKey, baseUrl, beforeBytes, model, report, targetChars, threadEvidence, recentEvidence }) {
   const maxBytes = getMaxOutputBytes(targetChars);
+  const statusItems = report.status?.data?.items;
+  const evidenceIds = new Set([
+    ...(recentEvidence?.items ?? []),
+    ...threadEvidence.items.flatMap((item) => item.evidence),
+  ].map((item) => item.id));
   let previousBytes = beforeBytes;
   let previousOutput = null;
-  let baselineThreads = extractOpenThreads(report.files["open_threads.md"].content);
+  let baselineThreads = extractOpenThreads(report.openThreads ?? report.files["open_threads.md"].content);
   const closedThreads = [];
 
   for (let pass = 1; pass <= DREAM_COMPACTION_MAX_PASSES; pass += 1) {
     const messages = previousOutput
       // Models estimate length imperfectly; leave headroom on retries.
-      ? createCompactionRetryPrompt({ output: previousOutput, targetChars: Math.floor(targetChars * 0.75) })
+      ? createCompactionRetryPrompt({ output: previousOutput, targetChars: Math.floor(targetChars * 0.75), statusItems, recentEvidence, threadEvidence })
       : createPrompt({ report, targetChars, threadEvidence, recentEvidence });
-    const content = await callDreamModel({ apiKey, baseUrl, messages, model });
-    const output = parseDreamJson(content);
+    const content = await callDreamModel({ apiKey, baseUrl, messages, model, withStatus: Boolean(statusItems) });
+    const output = parseDreamJson(content, Boolean(statusItems));
     validateDreamStructure(output);
+    if (statusItems) assertStatusAccounted(statusItems, output, evidenceIds);
     assertOpenThreadsAccounted(baselineThreads, output);
     closedThreads.push(...output.closedThreads);
     output.closedThreads = [...closedThreads];
@@ -762,6 +835,7 @@ function toPublicReport(result) {
     beforeBytes: result.beforeBytes,
     changed: result.changed,
     closedThreads: result.closedThreads || [],
+    ...(result.statusProposals ? { statusProposals: result.statusProposals } : {}),
     compactionPasses: result.compactionPasses,
     context: {
       evidenceBudgetChars: result.threadEvidence.evidenceBudgetChars,
@@ -789,7 +863,7 @@ async function dreamProject(slug, options) {
   let threadEvidence = {
     evidenceBudgetChars: options.targetChars,
     evidenceChars: 0,
-    openThreadCount: extractOpenThreads(report.files["open_threads.md"].content).length,
+    openThreadCount: extractOpenThreads(report.openThreads).length,
     items: [],
   };
 
@@ -837,6 +911,10 @@ async function dreamProject(slug, options) {
         throw new Error(`${file.path} changed while Dream was running. Retry from the latest memory.`);
       }
     }
+    const latestStatus = await memory.readMemoryStatus(report.status.owner);
+    if (latestStatus.content !== report.status.content) {
+      throw new Error("status.md changed while Dream was running. Retry from the latest memory.");
+    }
     await writeDreamOutput(report, compacted.output);
   });
 
@@ -847,6 +925,7 @@ async function dreamProject(slug, options) {
     changed: report.files["current_state.md"].content !== `${compacted.output.currentState}\n`
       || report.files["open_threads.md"].content !== `${compacted.output.openThreads}\n`,
     closedThreads: compacted.output.closedThreads,
+    statusProposals: compacted.output.statusProposals,
     compactionPasses: compacted.passes,
     report,
     skipped: null,
@@ -875,6 +954,9 @@ function printText(results) {
         .filter(Boolean)
         .join("\t"),
     );
+    for (const proposal of result.statusProposals ?? []) {
+      console.log("  proposal: " + proposal.id + " → " + proposal.to + " (" + proposal.eventId + ") " + proposal.reason);
+    }
   }
 }
 

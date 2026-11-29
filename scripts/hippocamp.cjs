@@ -13,6 +13,8 @@ const AGENTS = [
 
 const COMMANDS = {
   dream: "hippocamp-dream.cjs",
+  "status-check": "hippocamp-status-check.cjs",
+  "downgrade-status": "hippocamp-downgrade-status.cjs",
   mcp: "hippocamp-mcp.cjs",
   "install-codex": "install-codex.cjs",
   "install-claude": "install-claude.cjs",
@@ -29,6 +31,8 @@ Usage:
   hippocamp install
   hippocamp upgrade
   hippocamp dream
+  hippocamp status-check
+  hippocamp downgrade-status
   hippocamp mcp
   hippocamp install-codex
   hippocamp install-claude
@@ -41,6 +45,8 @@ Commands:
   install         Install into every agent found: Claude Code, Codex, Grok Build
   upgrade         Same as install; run with npx hippocamp@latest
   dream           Run offline Dream memory compaction
+  status-check    Check review dates for an explicit memory owner
+  downgrade-status  Export current status for an older Hippocamp package
   mcp             Run the local MCP server
   install-codex   Install the Hippocamp skill and MCP server into Codex
   install-claude  Install the Hippocamp skill and MCP server into Claude Code

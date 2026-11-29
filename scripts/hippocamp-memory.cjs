@@ -7,6 +7,8 @@ const os = require("node:os");
 const { promisify } = require("node:util");
 const MiniSearch = require("minisearch");
 const lockfile = require("proper-lockfile");
+const { STATUS_FILE, isStatusDocument, parseStatus, formatStatus, validateStatusUpdate, reviewStatus, renderStatus } = require("./hippocamp-status.cjs");
+const { STATUS_ARCHIVE, statusMigration, omitImportedStatusLines, showImportedStatusInSearch } = require("./hippocamp-status-migration.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -463,12 +465,12 @@ async function ensureParentDirectory(filePath) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
 }
 
-async function runGit(args, cwd, options = {}) {
+async function runGit(args, cwd, { rawOutput = false, ...options } = {}) {
   try {
     const result = await execFileAsync("git", args, { cwd, ...options });
     return {
       ok: true,
-      stdout: result.stdout.trim(),
+      stdout: rawOutput ? result.stdout : result.stdout.trim(),
       stderr: result.stderr.trim(),
     };
   } catch (error) {
@@ -524,8 +526,7 @@ function realpathExisting(targetPath, depth = 0) {
 
 // The Lagoon's own repository, or null: a repository that only encloses the Lagoon (a code
 // checkout, a home-directory repo) must never receive memory commits or pushes.
-async function getLagoonRepo() {
-  const repoCandidate = getGlobalRepoRoot();
+async function getLagoonRepo(repoCandidate = getGlobalRepoRoot()) {
   const repoRoot = await getGitRepoRoot(repoCandidate)
     || (!fsSync.existsSync(repoCandidate) ? findGitRootSync(realpathExisting(repoCandidate)) : null);
 
@@ -540,8 +541,8 @@ async function getLagoonRepo() {
   return { repoCandidate, repoRoot };
 }
 
-async function withLagoonLock(action, { createRoot = false } = {}) {
-  const repo = await getLagoonRepo();
+async function withLagoonLock(action, { createRoot = false, root } = {}) {
+  const repo = await getLagoonRepo(root);
   const lagoon = realpathExisting(repo.repoCandidate);
   let lockfilePath;
   if (repo.reason) {
@@ -777,7 +778,7 @@ async function pushToUpstream(repoRoot, result) {
 async function getDefaultSyncPaths(scope, projectRoot) {
   const scopeRoot = getScopeRoot(scope, projectRoot);
   const defaultNames =
-    scope === "project" ? [...DEFAULT_PROJECT_FILES, "events"] : [...DEFAULT_GLOBAL_FILES, "events", "projects"];
+    scope === "project" ? [...DEFAULT_PROJECT_FILES, STATUS_FILE, "events"] : [...DEFAULT_GLOBAL_FILES, STATUS_FILE, "events", "projects"];
   const paths = [];
 
   for (const name of defaultNames) {
@@ -1268,6 +1269,158 @@ function isProjectCurrentState(parts) {
   return parts[0] === "projects" && parts.length === 3 && parts[2] === "current_state.md";
 }
 
+function statusOwnerForPath(parts) {
+  if (parts.length === 1 && parts[0] === STATUS_FILE) return "global";
+  if (parts.length === 3 && parts[0] === "projects" && parts[2] === STATUS_FILE) return "project:" + parts[1];
+  return null;
+}
+
+function statusFileForOwner(owner) {
+  const project = /^project:([a-z0-9._-]+)$/.exec(owner)?.[1];
+  if (owner !== "global" && (!project || [".", "..", ".git"].includes(project))) throw new Error("Choose global or an explicit project owner for status.");
+  const relative = project ? path.join("projects", project, STATUS_FILE) : STATUS_FILE;
+  const file = assertRealPathInLagoon(path.join(getGlobalRoot(), relative));
+  if (realpathExisting(file) !== path.join(realpathExisting(getGlobalRoot()), relative)) {
+    throw new Error(owner + "/" + STATUS_FILE + " cannot point to another memory path.");
+  }
+  return file;
+}
+
+async function readMemoryStatus(owner) {
+  const file = statusFileForOwner(owner);
+  const content = await readFileIfExists(file);
+  return { owner, file, content, data: isStatusDocument(content) ? parseStatus(content, owner) : null };
+}
+
+async function replaceMemoryFile(file, content) {
+  if (content === null) {
+    await fs.unlink(file);
+    return;
+  }
+  await ensureParentDirectory(file);
+  const stage = await fs.mkdtemp(path.join(path.dirname(file), ".status-"));
+  try {
+    const staged = path.join(stage, path.basename(file));
+    const mode = (await statIfExists(file))?.mode;
+    await fs.writeFile(staged, content, "utf8");
+    if (mode !== undefined) await fs.chmod(staged, mode & 0o777);
+    await fs.rename(staged, file);
+  } finally {
+    await fs.rm(stage, { recursive: true, force: true });
+  }
+}
+
+async function commitStatusMigration(repoRoot, changes, downgrade) {
+  const paths = changes.map(({ relative }) => relative);
+  const applied = [];
+  let staged = false;
+  try {
+    for (const change of changes) {
+      if (await readFileIfExists(change.file) !== change.previous) {
+        throw new Error(change.relative + " changed during status migration.");
+      }
+      await replaceMemoryFile(change.file, change.next);
+      applied.push(change);
+    }
+    staged = true;
+    const add = await runGit(["add", "-A", "--", ...paths], repoRoot);
+    if (!add.ok) throw new Error(add.stderr);
+    const message = downgrade ? "hippocamp: export status for older clients" : "hippocamp: migrate legacy memory status";
+    const commit = await runGit(["commit", "--only", "-m", message, "--", ...paths], repoRoot);
+    if (!commit.ok) throw new Error(commit.stderr);
+  } catch (error) {
+    const rollback = await Promise.allSettled(applied.reverse().map(({ file, previous }) => replaceMemoryFile(file, previous)));
+    const reset = staged ? await runGit(["reset", "-q", "HEAD", "--", ...paths], repoRoot) : { ok: true };
+    if (!reset.ok || rollback.some(({ status }) => status === "rejected")) {
+      throw new Error("Status migration failed and could not fully roll back. Inspect Git status. " + error.message, { cause: error });
+    }
+    throw error;
+  }
+}
+
+async function migrateMemoryStatus({ root = getGlobalRoot(), downgrade = false } = {}) {
+  return withLagoonLock(async (repo) => {
+    if (repo.reason) throw new Error("Status migration requires its own Lagoon Git repo.");
+    assertLagoonWritable(repo);
+    const repoRoot = realpathExisting(repo.repoRoot);
+    const head = await runGit(["rev-parse", "--verify", "HEAD"], repoRoot);
+    if (!head.ok) return { changed: [], skipped: [], reason: "no_commit" };
+    const [status, indexed] = await Promise.all([
+      runGit(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], repoRoot, { rawOutput: true }),
+      runGit(["ls-files", "-z"], repoRoot, { rawOutput: true }),
+    ]);
+    if (!status.ok || !indexed.ok) throw new Error(status.stderr || indexed.stderr);
+    const dirty = new Set(status.stdout.split("\0").filter(Boolean).map((entry) => entry.slice(3)));
+    const tracked = new Set(indexed.stdout.split("\0"));
+
+    const projectsRoot = path.join(repoRoot, "projects");
+    const entries = realpathExisting(projectsRoot) === projectsRoot
+      ? await fs.readdir(projectsRoot, { withFileTypes: true }).catch((error) => {
+          if (error.code === "ENOENT") return [];
+          throw error;
+        })
+      : [];
+    const projects = entries.filter((entry) => entry.isDirectory() && /^[a-z0-9._-]+$/.test(entry.name) && entry.name !== ".git");
+    const scopes = [{ owner: "global", directory: "" }, ...projects.map(({ name }) => ({
+      owner: "project:" + name, directory: "projects/" + name,
+    }))];
+    const result = { changed: [], skipped: [] };
+    const changes = [];
+    const at = new Date().toISOString();
+    for (const { owner, directory } of scopes) {
+      const legacyPath = directory ? "open_threads.md" : "open_loops.md";
+      const names = { legacy: legacyPath, active: STATUS_FILE, archive: STATUS_ARCHIVE };
+      try {
+        const files = Object.entries(names).map(([key, name]) => {
+          const relative = path.posix.join(directory, name);
+          const file = path.join(repoRoot, relative);
+          if (realpathExisting(file) !== file) throw new Error(relative + " is a symbolic link.");
+          return { key, relative, file };
+        });
+        for (const file of files) file.previous = await readFileIfExists(file.file);
+        const previous = Object.fromEntries(files.map(({ key, previous }) => [key, previous]));
+        if ((downgrade && previous.active === null) || (!downgrade && isStatusDocument(previous.active) && previous.archive === null)) continue;
+        const changed = files.find(({ relative }) => dirty.has(relative));
+        if (changed) throw new Error(changed.relative + " has uncommitted changes.");
+        const local = files.find(({ relative, previous }) => previous !== null && !tracked.has(relative));
+        if (local) throw new Error(local.relative + " is outside Git history.");
+        const next = statusMigration({ owner, legacyPath, ...previous, downgrade, at });
+        if (!next) continue;
+        const data = parseStatus(downgrade ? next.archive : next.active, owner);
+        for (const file of files) {
+          if (next[file.key] !== file.previous) changes.push({ ...file, next: next[file.key] });
+        }
+        result.changed.push({ owner, items: data.items.length, unclassified: data.unclassified.length });
+      } catch (error) {
+        result.skipped.push({ owner, reason: error.message });
+      }
+    }
+    if (changes.length) await commitStatusMigration(repoRoot, changes, downgrade);
+    return result;
+  }, { root: path.resolve(expandHomePath(root)) });
+}
+
+async function checkMemoryStatus({ owner, now = new Date(), write = false, sync = true }) {
+  return withLagoonLock(async (repo) => {
+    const { file, data } = await readMemoryStatus(owner);
+    if (!data) return { owner, found: false, applied: false, changes: [] };
+    const review = reviewStatus(data, now);
+    let syncResult;
+    if (write) {
+      assertLagoonWritable(repo);
+      await replaceMemoryFile(file, formatStatus(review.data));
+      if (sync) {
+        syncResult = await syncMemoryLocked({
+          scope: "global",
+          paths: [file],
+          message: "hippocamp: check memory status for " + owner,
+        }, repo);
+      }
+    }
+    return { owner, found: true, applied: write, checkedAt: review.data.lastCheckedAt, changes: review.changes, sync: syncResult };
+  });
+}
+
 async function writeMemoryFile({ scope, path: relativePath, content, projectRoot, sync = true }) {
   const body = requireNonEmptyString(content, "content");
 
@@ -1288,9 +1441,25 @@ async function writeMemoryFile({ scope, path: relativePath, content, projectRoot
       const saved = await readFileIfExists(target.absolutePath);
       nextContent = formatDreamCurrentState(body, getDreamReviewMarker(saved ?? ""));
     }
+    const statusOwner = statusOwnerForPath(fromGlobal);
+    const realStatusOwner = statusOwnerForPath(realFromGlobal);
     nextContent = ensureTrailingNewline(nextContent);
-    await ensureParentDirectory(target.absolutePath);
-    await fs.writeFile(target.absolutePath, nextContent, "utf8");
+    const previousStatusContent = statusOwner || realStatusOwner ? await readFileIfExists(target.absolutePath) : null;
+    if ((statusOwner || realStatusOwner) && (isStatusDocument(previousStatusContent) || isStatusDocument(nextContent))) {
+      if (statusOwner !== realStatusOwner) throw new Error("Status writes must use the owning path.");
+      if (scope === "project" && (!getProjectSlug(projectRoot) || !isProjectRepository(projectRoot))) {
+        throw new Error("Cannot identify the status owner. Choose a project repository or use its explicit projects/<slug>/status.md path. Use global scope deliberately for global status.");
+      }
+      const previous = await readMemoryStatus(statusOwner);
+      if (previous.content !== null && !previous.data) throw new Error("status.md is an existing note. Rename it before adding tracked status.");
+      const next = parseStatus(nextContent, statusOwner);
+      validateStatusUpdate(previous.data, next);
+      await replaceMemoryFile(previous.file, formatStatus(next));
+      nextContent = formatStatus(next);
+    } else {
+      await ensureParentDirectory(target.absolutePath);
+      await fs.writeFile(target.absolutePath, nextContent, "utf8");
+    }
 
     const syncResult = sync
       ? await syncMemoryLocked({
@@ -1524,21 +1693,25 @@ async function readRecentEvents({ projectRoot, after, before = new Date().toISOS
 
 async function listCuratedMarkdownFiles(scope, root) {
   const markdownFiles = await walkMarkdownFiles(root);
+  const hasStatus = markdownFiles.includes(STATUS_FILE) && isStatusDocument(await readFileIfExists(path.join(root, STATUS_FILE)));
 
   return markdownFiles.filter(
     (relativePath) =>
-      !relativePath.startsWith("events/") && (scope !== "global" || !relativePath.startsWith("projects/")),
+      !relativePath.startsWith("events/") && (!hasStatus || relativePath !== STATUS_FILE)
+      && (scope !== "global" || !relativePath.startsWith("projects/")),
   );
 }
 
-async function collectMarkdownDocuments({ scope, root, curatedFiles }) {
+async function collectMarkdownDocuments({ scope, root, curatedFiles, status }) {
   const documents = [];
+  const legacyPath = scope === "global" ? "open_loops.md" : "open_threads.md";
 
   for (const relativePath of curatedFiles) {
+    const content = await fs.readFile(path.join(root, relativePath), "utf8");
     documents.push({
       scope,
       path: relativePath,
-      body: await fs.readFile(path.join(root, relativePath), "utf8"),
+      body: relativePath === legacyPath ? showImportedStatusInSearch(content, status) : content,
     });
   }
 
@@ -1693,7 +1866,7 @@ function toSearchResult(queryInfo, { document, score }) {
   };
 }
 
-async function loadSearchIndex(scopes, projectRoot) {
+async function loadSearchIndex(scopes, projectRoot, views) {
   const sources = [];
   const signature = [];
 
@@ -1711,7 +1884,11 @@ async function loadSearchIndex(scopes, projectRoot) {
       signature.push(`${filePath}:${stats?.mtimeMs}:${stats?.size}`);
     }
 
-    sources.push({ scope, root, eventFiles, curatedFiles });
+    const status = views.get(scope)?.data;
+    const imported = status?.items.filter(({ legacyLine }) => legacyLine)
+      .map(({ legacyLine, status, title }) => ({ legacyLine, status, title }));
+    if (imported?.length) signature.push(JSON.stringify(imported));
+    sources.push({ scope, root, eventFiles, curatedFiles, status });
   }
 
   const cacheKey = sources.map((source) => `${source.scope}:${source.root}`).join("|");
@@ -1750,6 +1927,15 @@ async function loadSearchIndex(scopes, projectRoot) {
   return loaded;
 }
 
+async function statusView(owner, conflictingFiles = new Set()) {
+  try {
+    if (conflictingFiles.has(realpathExisting(statusFileForOwner(owner)))) throw new Error("file has a Git conflict.");
+    return await readMemoryStatus(owner);
+  } catch (error) {
+    return { owner, error: error.message };
+  }
+}
+
 async function searchMemory({ query, scope = "both", projectRoot, maxResults = 5 }) {
   const queryInfo = createQueryInfo(query);
   const clampedMaxResults = Math.max(1, Math.min(Number(maxResults) || 5, 20));
@@ -1758,7 +1944,11 @@ async function searchMemory({ query, scope = "both", projectRoot, maxResults = 5
   const scopes = [
     ...new Set((scope === "both" ? ["global", "project"] : [scope]).map((name) => (name === "project" && !hasProject ? "global" : name))),
   ];
-  const search = await loadSearchIndex(scopes, projectRoot);
+  const views = new Map(await Promise.all(scopes.map(async (scope) => {
+    const owner = scope === "global" ? "global" : "project:" + getProjectSlug(projectRoot);
+    return [scope, await statusView(owner)];
+  })));
+  const search = await loadSearchIndex(scopes, projectRoot, views);
   const results = [];
 
   const candidates = queryInfo.tokens.length && search.documents.length ? rankSearchDocuments(queryInfo, search) : [];
@@ -1781,10 +1971,31 @@ async function searchMemory({ query, scope = "both", projectRoot, maxResults = 5
     }
   }
 
+  const statusMatches = [];
+  const statusErrors = [];
+  for (const [scope, view] of views) {
+    const { owner } = view;
+    if (view.error) statusErrors.push({ owner, error: view.error });
+    if (!view.data && !view.error) continue;
+    const items = (view.data?.items ?? []).map(({ id, title, status, eventIds, transitions }) => ({
+      summary: { owner, id, title, status, asOf: transitions.at(-1).at }, eventIds,
+    }));
+    for (const result of results) {
+      if (result.scope !== scope || !result.id) continue;
+      result.historical = true;
+      const linked = items.filter((item) => item.eventIds.includes(result.id));
+      if (linked.length) result.statusMatches = linked.map((item) => item.summary);
+    }
+    const direct = items.find(({ summary }) => summary.id === queryInfo.original.trim().toLowerCase());
+    if (direct) statusMatches.push(direct.summary);
+  }
+
   return {
     query: queryInfo.original,
     scannedFiles: search.scannedFiles,
     results,
+    ...(statusMatches.length ? { statusMatches } : {}),
+    ...(statusErrors.length ? { statusErrors } : {}),
   };
 }
 
@@ -1869,11 +2080,21 @@ async function wakeUpLocked(projectRoot, updateTask, repo) {
     (repo.blocked?.conflictingPaths || []).map((file) => path.join(repo.repoRoot, file)),
   );
 
+  const statusViews = [];
+  for (const owner of projectSlug ? ["global", "project:" + projectSlug] : ["global"]) {
+    statusViews.push(await statusView(owner, conflictingFiles));
+  }
+
   async function readWakeUpFile(scope, relativePath) {
     try {
       const target = resolveScopedPath(scope, relativePath, projectRoot);
       if (conflictingFiles.has(realpathExisting(target.absolutePath))) return null;
-      return await readFileIfExists(target.absolutePath);
+      const content = await readFileIfExists(target.absolutePath);
+      if (relativePath === "open_loops.md" || relativePath === "open_threads.md") {
+        const owner = scope === "global" ? "global" : "project:" + projectSlug;
+        return omitImportedStatusLines(content, statusViews.find((view) => view.owner === owner)?.data);
+      }
+      return content;
     } catch (error) {
       if (error.message === SYMLINK_ESCAPE) return null;
       throw error;
@@ -1931,6 +2152,12 @@ async function wakeUpLocked(projectRoot, updateTask, repo) {
     }
   }
 
+  for (const view of statusViews) {
+    const { owner } = view;
+    if (view.error) sections.push("", "## Memory Status — " + owner, "", "Unavailable: " + view.error);
+    else if (view.data) sections.push("", "## Memory Status — " + owner, "", renderStatus(view.data));
+  }
+
   if (missing.length) {
     sections.push("", "## Missing Files", "", ...missing.map((item) => `- ${item}`));
   }
@@ -1968,6 +2195,9 @@ module.exports = {
   assertLagoonWritable,
   readMemoryFile,
   writeMemoryFile,
+  readMemoryStatus,
+  checkMemoryStatus,
+  migrateMemoryStatus,
   appendEvent,
   linkEventKeywords,
   listDirectoryEntries,

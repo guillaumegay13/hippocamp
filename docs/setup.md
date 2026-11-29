@@ -23,6 +23,18 @@ Installed through npx, the installer copies the package to `~/.hippocamp/<versio
 The Codex installer refreshes `~/.codex/AGENTS.md`. The Claude installer refreshes `~/.claude/CLAUDE.md`. The Grok installer refreshes `~/.grok/rules/hippocamp.md` and registers the MCP server with `HIPPOCAMP_AGENT=grok`.
 Managed instruction blocks tell the agent to call `wake_up` at the start of new top-level coding tasks before repo exploration or edits.
 
+### Status migration and downgrade
+
+Upgrade imports uniquely labeled `[open]` and `[blocked]` action bullets from committed `open_threads.md` and `open_loops.md` files. It marks files with ambiguous legacy entries as `unclassified` and keeps their prose visible. The migration creates one local Git commit for the changed scopes. It skips a scope with uncommitted edits or an existing ordinary `status.md` note. The installer reports skipped scopes and the reason.
+
+Restart all agents on the shared Lagoon after upgrading. The older package can still read the legacy notes at the time of the upgrade. For a downgrade, use the current package to export current status before switching package versions:
+
+```sh
+hippocamp downgrade-status
+```
+
+Pass `--global-root PATH` to select a different Lagoon. The command commits a local export of active work, including work added after upgrade, and archives full status history in `status.md.disabled`. The export exits with status 1 if it skips a scope. Check the reported reason and commit or reconcile that scope before switching packages. Later upgrades restore the same IDs and transitions. If an older client changed the generated section, the upgrade keeps those edits and reports the scope for reconciliation.
+
 ## Lagoon Repo
 
 Hippocamp keeps memory in a local Git repo. The installer creates `~/.lagoon` if it is missing. To use memory you already have on another machine, clone it first:

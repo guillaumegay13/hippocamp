@@ -22,6 +22,26 @@ npm run upgrade:claude
 npm run upgrade:grok
 ```
 
+## Explicit status eval
+
+```bash
+npm run eval:status
+npm run eval:status -- --lagoon ~/.lagoon
+npm run eval:lagoon -- --scope both
+```
+
+The status pilot seeds synthetic scenarios in a disposable Lagoon. Pass `--lagoon PATH` to add the retrieval cases from a committed Lagoon snapshot with `evals/retrieval-cases.json`. The command removes the clone remote and uses mocked Dream responses.
+
+The terminal reports the expected and observed result of every scenario. The eval saves a Markdown report, per-query JSON, a Lagoon diff, and before/after wake-up samples beside the disposable clone. The retrieval comparison reports hit rate at five, false positives, and which previously passing queries regressed. Existing misses are labeled separately. An invalid status outcome or any retrieval regression exits nonzero.
+
+Run the upgrade round trip with an installed older package and a local Codex executable:
+
+```bash
+npm run eval:status-migration -- --old-package /path/to/older/hippocamp
+```
+
+The round trip uses a temporary Codex home and a synthetic Lagoon. Pass `--lagoon PATH` to seed the examples in a disposable clone of an existing Lagoon. It runs the upgrade twice, adds and closes work, exports to the old format, then upgrades again. The report includes each expected and observed result, the upgrade and downgrade diffs, and wake-up samples from both versions.
+
 ## Work continuity benchmark
 
 `npm run eval:continuity` measures what Hippocamp is built for: a coding agent that keeps working on a project across independent sessions and acts on earlier decisions, constraints and state without being told to look them up.

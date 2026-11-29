@@ -20,6 +20,7 @@ Usage:
   npm run eval:lagoon -- [--cases PATH] [--top-k K]
 
 Options:
+  --scope S     project, global, or both. Default: project.
   --cases PATH  Cases JSON. Default: <Lagoon root>/${DEFAULT_CASES}
   --top-k K     Results retrieved per query, at most ${MAX_TOP_K}. Default: 5
   --help        Show this help
@@ -30,7 +31,7 @@ Cases file:
 }
 
 function parseArgs(argv) {
-  const options = { cases: path.join(memory.getGlobalRoot(), DEFAULT_CASES), topK: 5, help: false };
+  const options = { cases: path.join(memory.getGlobalRoot(), DEFAULT_CASES), topK: 5, scope: "project", help: false };
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -39,6 +40,9 @@ function parseArgs(argv) {
       options.help = true;
     } else if (token === "--cases") {
       options.cases = argv[++index];
+    } else if (token === "--scope") {
+      options.scope = argv[++index];
+      if (!["project", "global", "both"].includes(options.scope)) throw new Error("--scope must be project, global, or both.");
     } else if (token === "--top-k") {
       const number = Number(argv[++index]);
 
@@ -55,67 +59,70 @@ function parseArgs(argv) {
   return options;
 }
 
-async function run(options) {
-  if (!fsSync.existsSync(options.cases)) {
-    throw new Error(`Missing ${options.cases}. Run with --help for the file format.`);
-  }
-
-  const { cases } = JSON.parse(await fs.readFile(options.cases, "utf8"));
-  // searchMemory derives the project slug from the folder name, so a temp path per
-  // slug reads that project's memory without touching any real repo. The folder is
-  // not created: an existing empty folder has no project and reads global memory.
+async function evaluateLagoon(cases, { scope = "project", topK = 5 } = {}) {
   const sandboxRoot = await fs.mkdtemp(path.join(os.tmpdir(), "hippocamp-eval-lagoon-"));
-  const answerable = { count: 0, hit: 0, mrr: 0, chars: 0, topScores: [] };
-  const empty = { count: 0, correct: 0, topScores: [] };
-
+  const rows = [];
   try {
     for (const item of cases) {
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(String(item.project))) {
-        throw new Error(`Invalid project slug: ${item.project}`);
+        throw new Error("Invalid project slug: " + item.project);
       }
-
+      // Leave this path nonexistent. A real empty folder would resolve to global memory.
       const projectRoot = path.join(sandboxRoot, item.project);
-
-      const search = await memory.searchMemory({
+      const search = await memory.searchMemory({ query: item.query, scope, projectRoot, maxResults: topK });
+      const rank = search.results.findIndex((result) => item.expect.includes(result.id)) + 1;
+      const empty = !search.results.length && !search.statusMatches?.length;
+      rows.push({
+        project: item.project,
         query: item.query,
-        scope: "project",
-        projectRoot,
-        maxResults: options.topK,
+        expected: item.expect,
+        observed: search.results.map(({ id, scope, path }) => ({ id, scope, path })),
+        observedStatus: [...new Set([
+          ...(search.statusMatches ?? []),
+          ...search.results.flatMap((result) => result.statusMatches ?? []),
+        ].map(({ id, status }) => id + " [" + status + "]"))],
+        rank,
+        passed: item.expect.length ? rank > 0 : empty,
+        topScore: search.results[0]?.score ?? 0,
+        snippetChars: search.results.reduce((sum, result) => sum + result.snippet.length, 0),
       });
-      const topScore = search.results[0]?.score ?? 0;
-
-      if (!item.expect.length) {
-        empty.count += 1;
-        empty.correct += search.results.length ? 0 : 1;
-        empty.topScores.push(topScore);
-        console.log(`${search.results.length ? "MISS" : "ok  "}  empty   top ${topScore}  [${item.project}] ${item.query}`);
-        continue;
-      }
-
-      const rank = search.results.findIndex((result) => item.expect.includes(result.id));
-      answerable.count += 1;
-      answerable.hit += rank === -1 ? 0 : 1;
-      answerable.mrr += rank === -1 ? 0 : 1 / (rank + 1);
-      answerable.chars += search.results.reduce((sum, result) => sum + result.snippet.length, 0);
-      answerable.topScores.push(topScore);
-      console.log(
-        `${rank === -1 ? "MISS" : "ok  "}  rank ${rank === -1 ? "-" : rank + 1}  top ${topScore}  [${item.project}] ${item.query}`,
-      );
     }
   } finally {
     await fs.rm(sandboxRoot, { recursive: true, force: true });
   }
+  const answerable = rows.filter((row) => row.expected.length);
+  const negative = rows.filter((row) => !row.expected.length);
+  const sum = (values) => values.reduce((total, value) => total + value, 0);
+  return {
+    scope,
+    topK,
+    rows,
+    answerable: answerable.length,
+    hits: answerable.filter((row) => row.passed).length,
+    mrr: sum(answerable.map((row) => row.rank ? 1 / row.rank : 0)) / Math.max(1, answerable.length),
+    snippetChars: Math.round(sum(answerable.map((row) => row.snippetChars)) / Math.max(1, answerable.length)),
+    negative: negative.length,
+    empty: negative.filter((row) => row.passed).length,
+  };
+}
 
-  const percent = (part, whole) => `${((part / Math.max(whole, 1)) * 100).toFixed(1)}%`;
-  const range = (scores) => (scores.length ? `${Math.min(...scores)}-${Math.max(...scores)}` : "n/a");
-
-  console.log(`\nLagoon retrieval, K=${options.topK}, ${cases.length} cases`);
-  console.log(
-    `answerable (${answerable.count})  Hit@K ${percent(answerable.hit, answerable.count)}  MRR ${(answerable.mrr / Math.max(answerable.count, 1)).toFixed(3)}  context ${Math.round(answerable.chars / Math.max(answerable.count, 1))} chars  top score ${range(answerable.topScores)}`,
-  );
-  console.log(
-    `no memory  (${empty.count})  empty result ${percent(empty.correct, empty.count)}  top score ${range(empty.topScores)}`,
-  );
+async function run(options) {
+  if (!fsSync.existsSync(options.cases)) {
+    throw new Error("Missing " + options.cases + ". Run with --help for the file format.");
+  }
+  const { cases } = JSON.parse(await fs.readFile(options.cases, "utf8"));
+  const result = await evaluateLagoon(cases, options);
+  const percent = (part, whole) => ((part / Math.max(whole, 1)) * 100).toFixed(1) + "%";
+  for (const row of result.rows) {
+    const expected = row.expected.length ? row.expected.join(" or ") : "no memory";
+    const observed = row.rank ? "rank " + row.rank : [...row.observed.map((hit) => hit.id || hit.path), ...row.observedStatus].join(", ") || "no memory";
+    console.log((row.passed ? "PASS" : "FAIL") + " [" + row.project + "] " + row.query + " | expected " + expected + " | observed " + observed);
+  }
+  console.log("\nLagoon retrieval, K=" + result.topK + ", " + result.rows.length + " cases, scope=" + result.scope);
+  console.log("Answerable: " + result.hits + "/" + result.answerable + " hit (" + percent(result.hits, result.answerable)
+    + "), MRR " + result.mrr.toFixed(3) + ", mean snippet context " + result.snippetChars + " chars");
+  console.log("No expected memory: " + result.empty + "/" + result.negative + " empty ("
+    + percent(result.empty, result.negative) + ")");
 }
 
 async function main() {
@@ -129,7 +136,11 @@ async function main() {
   await run(options);
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { evaluateLagoon };
