@@ -33,7 +33,7 @@ Restart all agents on the shared Lagoon after upgrading. The older package can s
 hippocamp downgrade-status
 ```
 
-Pass `--global-root PATH` to select a different Lagoon. The command commits a local export of active work, including work added after upgrade, and archives full status history in `status.md.disabled`. Later upgrades restore the same IDs and transitions. If an older client changed the generated section, the upgrade keeps those edits and reports the scope for reconciliation.
+Pass `--global-root PATH` to select a different Lagoon. The command commits a local export of active work, including work added after upgrade, and archives full status history in `status.md.disabled`. The export exits with status 1 if it skips a scope. Check the reported reason and commit or reconcile that scope before switching packages. Later upgrades restore the same IDs and transitions. If an older client changed the generated section, the upgrade keeps those edits and reports the scope for reconciliation.
 
 ## Lagoon Repo
 

@@ -1397,7 +1397,7 @@ async function migrateMemoryStatus({ root = getGlobalRoot(), downgrade = false }
     }
     if (changes.length) await commitStatusMigration(repoRoot, changes, downgrade);
     return result;
-  }, { root });
+  }, { root: path.resolve(expandHomePath(root)) });
 }
 
 async function checkMemoryStatus({ owner, now = new Date(), write = false, sync = true }) {

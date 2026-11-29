@@ -145,3 +145,17 @@ test("Dream leaves the curated files intact when the status checker updates the 
   assert.equal(await fs.readFile(path.join(f.folder, "current_state.md"), "utf8"), f.current);
   assert.equal(await fs.readFile(path.join(f.folder, "open_threads.md"), "utf8"), f.threads);
 });
+
+test("status-check reports failed sync while allowing explicit local-only writes", async (t) => {
+  const f = await fixture(t);
+  await f.save(f.record);
+  const cli = require.resolve("../scripts/hippocamp.cjs");
+  const args = [cli, "status-check", "--owner", f.owner, "--write"];
+  const run = promisify(execFile);
+  await assert.rejects(run(process.execPath, args), (error) => {
+    const result = JSON.parse(error.stdout);
+    return error.code === 1 && result.applied && result.sync.reason === "not_git_repo";
+  });
+  const { stdout } = await run(process.execPath, [...args, "--no-sync"]);
+  assert.equal(JSON.parse(stdout).applied, true);
+});

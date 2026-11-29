@@ -139,3 +139,25 @@ test("an existing ordinary status.md keeps its content and search behavior", asy
   assert.equal((await memory.migrateMemoryStatus({ root: f.root, downgrade: true })).changed.length, 0);
   assert.equal(await f.read("status.md"), original);
 });
+
+test("downgrade CLI rejects blank and unborn roots and accepts a quoted home path", async (t) => {
+  const f = await fixture(t);
+  await prepareLagoon(f.root);
+  const cli = require.resolve("../scripts/hippocamp.cjs");
+  const run = (root, env = process.env) => execFileSync(process.execPath,
+    [cli, "downgrade-status", "--global-root", root], { env, encoding: "utf8", stdio: "pipe" });
+
+  const head = f.git("rev-parse", "HEAD");
+  assert.throws(() => run(""), (error) => error.status === 1 && /Use --global-root PATH/.test(error.stderr));
+  assert.equal(f.git("rev-parse", "HEAD"), head);
+
+  const unborn = path.join(f.root, "unborn");
+  await fs.mkdir(unborn);
+  execFileSync("git", ["init", "--quiet", "-b", "main"], { cwd: unborn, stdio: "pipe" });
+  assert.throws(() => run(unborn), (error) => error.status === 1 && JSON.parse(error.stdout).reason === "no_commit");
+
+  const home = path.dirname(f.root);
+  const result = JSON.parse(run("~/" + path.basename(f.root), { ...process.env, HOME: home, USERPROFILE: home }));
+  assert.equal(result.changed.length, 1);
+  assert.match(await f.read("open_threads.md"), /Memory status for older Hippocamp/);
+});

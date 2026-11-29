@@ -77,7 +77,10 @@ async function evaluateLagoon(cases, { scope = "project", topK = 5 } = {}) {
         query: item.query,
         expected: item.expect,
         observed: search.results.map(({ id, scope, path }) => ({ id, scope, path })),
-        observedStatus: (search.statusMatches ?? []).map(({ id, status }) => id + " [" + status + "]"),
+        observedStatus: [...new Set([
+          ...(search.statusMatches ?? []),
+          ...search.results.flatMap((result) => result.statusMatches ?? []),
+        ].map(({ id, status }) => id + " [" + status + "]"))],
         rank,
         passed: item.expect.length ? rank > 0 : empty,
         topScore: search.results[0]?.score ?? 0,

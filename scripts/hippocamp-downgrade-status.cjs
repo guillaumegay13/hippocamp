@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-const path = require("node:path");
 const { migrateMemoryStatus } = require("./hippocamp-memory.cjs");
 
 async function main() {
@@ -10,12 +9,12 @@ async function main() {
     console.log("Commit a local export of current status into legacy wake-up files before installing an older package.");
     return;
   }
-  if (args.length && (args.length !== 2 || args[0] !== "--global-root" || args[1].startsWith("--"))) {
+  if (args.length && (args.length !== 2 || args[0] !== "--global-root" || !args[1].trim() || args[1].startsWith("--"))) {
     throw new Error("Use --global-root PATH or --help.");
   }
-  const result = await migrateMemoryStatus({ root: args[1] ? path.resolve(args[1]) : undefined, downgrade: true });
+  const result = await migrateMemoryStatus({ root: args[1], downgrade: true });
   console.log(JSON.stringify(result, null, 2));
-  if (result.skipped.length) process.exitCode = 1;
+  if (result.skipped.length || result.reason) process.exitCode = 1;
 }
 
 main().catch((error) => {

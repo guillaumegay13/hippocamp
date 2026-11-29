@@ -54,8 +54,11 @@ async function main() {
   await fs.mkdir(path.join(lagoon, "projects"), { recursive: true });
   await fs.mkdir(path.dirname(path.join(lagoon, legacyPath)));
   await fs.writeFile(path.join(lagoon, legacyPath), "# Open Threads\n\n- [open] " + upgradeTask + "\n- " + ambiguousTask + "\n");
-  await git("add", "--", legacyPath);
-  await git("commit", "-qm", "Add explicit and unclassified eval examples");
+  const eventFile = "projects/" + project + "/events/2025-01-01.md";
+  await fs.mkdir(path.dirname(path.join(lagoon, eventFile)));
+  await fs.writeFile(path.join(lagoon, eventFile), "# 2025-01-01\n\n## 08:00 - Rollout notes\nCues: release, rollout\n\nThe sample rollout is planned.\n");
+  await git("add", "--", legacyPath, eventFile);
+  await git("commit", "-qm", "Add status and keyword upgrade examples");
   const baseline = await git("rev-parse", "HEAD");
   const legacyBefore = await readLegacy();
   const projectRoot = path.join(sandbox, "checkouts", project);
@@ -84,18 +87,21 @@ async function main() {
   const { data } = await memory.readMemoryStatus(owner);
   const imported = data?.items.find((item) => item.title === upgradeTask);
   const migratedHead = await git("rev-parse", "HEAD");
+  const commits = (await git("log", "--format=%s", baseline + ".." + migratedHead)).split("\n");
+  const migrationCommits = commits.filter((subject) => subject === "hippocamp: migrate legacy memory status");
   const newWake = await wake("02-upgraded-wake", memory);
   const oldDuring = await wake("03-older-client-after-upgrade", oldMemory);
   record("Actual upgrade", "Explicit action imported once, ambiguous work unclassified, old prose preserved",
-    "status=" + imported?.status + ", unclassified scopes in sample=" + data?.unclassified.length + ", local commits=" + await git("rev-list", "--count", baseline + "..HEAD"),
+    "status=" + imported?.status + ", unclassified scopes in sample=" + data?.unclassified.length + ", status migration commits=" + migrationCommits.length,
     first.ok && imported?.status === "open" && data.unclassified.length === 1
     && newWake.split(upgradeTask).length === 2 && newWake.includes("[unclassified] open_threads.md")
     && !data.items.some((item) => item.title === ambiguousTask)
     && oldDuring.includes(upgradeTask) && (await readLegacy()) === legacyBefore
-    && (await git("rev-list", "--count", baseline + "..HEAD")) === "1");
+    && migrationCommits.length === 1 && commits[0] === migrationCommits[0]
+    && commits.slice(1).every((subject) => subject === "hippocamp: link event keywords"));
   const repeat = await upgrade();
   record("Repeat upgrade", "No new commit", "changed scopes=" + repeat.lagoon.statusMigration?.changed.length,
-    !repeat.lagoon.statusMigration?.changed.length && (await git("rev-parse", "HEAD")) === migratedHead);
+    repeat.lagoon.statusMigration?.changed.length === 0 && (await git("rev-parse", "HEAD")) === migratedHead);
   if (!imported) throw new Error("The upgrade did not import the sample record.");
 
   const searchSample = () => memory.searchMemory({ scope: "project", projectRoot, query: upgradeTask });
@@ -132,10 +138,12 @@ async function main() {
   record("Re-upgrade", "Restore exact status and keep new work visible once", "history exact=" + (restored === canonical),
     restore.lagoon.statusMigration?.changed.some((scope) => scope.owner === owner) && restored === canonical
     && restoredWake.split(newTask).length === 2 && !restoredWake.includes(upgradeTask));
-  const eventChanges = await git("diff", "--name-only", baseline + "..HEAD", "--", ":(glob)**/events/**");
+  const statusEventChanges = await git("diff", "--name-only", migratedHead + "^..HEAD", "--", ":(glob)**/events/**");
   const remotes = await git("remote");
-  record("Clone boundaries", "No event changes, no remote, clean worktree", "changed event paths=" + (eventChanges || "none") + ", remotes=" + (remotes || "none"),
-    !eventChanges && !remotes && !(await git("status", "--porcelain")));
+  record("Clone boundaries", "Status migration leaves events intact. The existing keyword upgrade can run separately.",
+    "event changes by status migration=" + (statusEventChanges || "none") + ", remotes=" + (remotes || "none"),
+    !statusEventChanges && !remotes && !(await git("status", "--porcelain"))
+    && (await fs.readFile(path.join(lagoon, eventFile), "utf8")).includes("[[rollout]]"));
   const report = { sourceCommit, lagoon, olderVersion: oldManifest.version, checks };
   await fs.writeFile(path.join(sandbox, "eval.json"), JSON.stringify(report, null, 2) + "\n");
   await fs.writeFile(path.join(sandbox, "upgrade.diff"), await git("diff", baseline, migratedHead) + "\n");

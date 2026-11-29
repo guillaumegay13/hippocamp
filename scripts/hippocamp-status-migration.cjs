@@ -71,7 +71,7 @@ function legacyExport(data, legacy, legacyPath) {
   if (cleaned.includes(EXPORT_START) || cleaned.includes(EXPORT_END)) {
     throw new Error("Found a legacy status export while status.md is active.");
   }
-  // Preserve the original bytes around the generated section so re-upgrade can undo it exactly.
+  // Keep the remaining legacy prose outside the generated section. Re-upgrade restores the status records and removes that section.
   return cleaned + eol + eol + exportedBlock(data, eol) + eol;
 }
 

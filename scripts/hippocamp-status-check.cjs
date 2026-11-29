@@ -21,7 +21,9 @@ async function main() {
     sync: !flags.includes("--no-sync"),
   });
   console.log(JSON.stringify(result, null, 2));
-  if (result.sync?.pushed === false) process.exitCode = 1;
+  if (result.sync && result.sync.pushed !== true && result.sync.reason !== "no_changes_to_commit") {
+    process.exitCode = 1;
+  }
 }
 
 main().catch((error) => {

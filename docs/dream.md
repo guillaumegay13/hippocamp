@@ -44,7 +44,7 @@ The GitHub Actions template at `assets/github-actions/hippocamp-dream.yml` is me
 
 ## Explicit status pilot
 
-For an opted-in project, schedule the deterministic status checker before Dream. You can preview the review transitions without saving them:
+For a project with tracked records in `projects/<slug>/status.md`, schedule the deterministic status checker before Dream. You can preview the review transitions without saving them:
 
 ```bash
 hippocamp status-check --owner project:example
@@ -53,7 +53,7 @@ hippocamp status-check --owner project:example --write
 
 Use `--owner global` for global records. The checker records the check time and moves each due current claim to `needs review`. It leaves action states to verified checks or human decisions. Use `--no-sync` with `--write` for an isolated clone or a local-only check.
 
-Dream receives the project's tracked IDs and states. Its response must account for every ID exactly once. It may report proposed transitions backed by supplied event IDs. Review proposals separately before recording them. If validation fails or the status file changes during compaction, Dream keeps the curated files and reports the project error. Other scopes continue. Dream's PR still contains only the two curated files.
+Dream receives the project's tracked IDs and states. Its response must account for every ID exactly once. It may report proposed transitions backed by supplied event IDs. Proposals appear as `proposal:` lines in text output or under `statusProposals` with `--json`. Review them before recording any transition. If validation fails or the status file changes during compaction, Dream keeps the curated files and reports the project error. Other scopes continue. Dream's PR still contains only the two curated files.
 
 ## Railway
 
